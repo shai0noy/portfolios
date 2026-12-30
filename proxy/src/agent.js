@@ -120,8 +120,12 @@ export async function handleAgent(request, env, ctx, corsHeaders) {
         corsHeaders
       );
     } catch (e) {
-      const status = e instanceof AgentApiError ? e.status : 500;
-      return jsonResponse({ error: e.message || 'Failed to generate agent private key' }, status, corsHeaders);
+      const status = e instanceof AgentApiError ? e.status : e?.oauthError ? 401 : 500;
+      const message =
+        e?.oauthError?.error === 'invalid_grant'
+          ? 'Your Google OAuth refresh token has expired or was revoked. Please sign in again and try again.'
+          : e.message || 'Failed to generate agent private key';
+      return jsonResponse({ error: message }, status, corsHeaders);
     }
   }
 
@@ -293,6 +297,10 @@ export async function handleAgent(request, env, ctx, corsHeaders) {
     );
   } catch (e) {
     const status = e instanceof AgentApiError ? e.status : e?.oauthError ? 401 : 500;
-    return jsonResponse({ error: e.message || 'Internal Agent API error' }, status, corsHeaders);
+    const message =
+      e?.oauthError?.error === 'invalid_grant'
+        ? 'Google OAuth refresh token expired or was revoked (if your Google Cloud OAuth consent screen is in Testing mode, refresh tokens expire after 7 days). Sign in again and rotate your Agent Private Key.'
+        : e.message || 'Internal Agent API error';
+    return jsonResponse({ error: message }, status, corsHeaders);
   }
 }

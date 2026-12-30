@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Box, Button, Typography, CircularProgress, Paper, Container, TextField, Stack } from '@mui/material';
+import { Box, Button, Typography, CircularProgress, Paper, Container, TextField, Stack, Link } from '@mui/material';
 import GoogleIcon from '@mui/icons-material/Google';
 import { initializeGapi, ensureGapi, signIn, checkSheetExists, hasValidToken, findSpreadsheetByName, consumePendingOAuthError } from '../lib/google';
 import { createPortfolioSpreadsheet, DEFAULT_SHEET_NAME } from '../lib/sheets/index';
@@ -211,6 +211,11 @@ export function Login({ onLogin }: { onLogin: (sheetId: string) => void }) {
             </Stack>
           )}
         </Paper>
+        <Typography variant="caption" color="text.secondary" display="block" textAlign="center" sx={{ mt: 2 }}>
+          <Link href="/portfolios/privacy" color="inherit" underline="hover">
+            {t('Privacy Policy', 'מדיניות פרטיות')}
+          </Link>
+        </Typography>
       </Container>
     </Box>
   );

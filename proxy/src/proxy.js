@@ -54,40 +54,45 @@ export async function invokeApi(apiId, params, env, ctx, corsHeaders) {
     taseFetchDate = getTaseFetchDate(params);
   }
 
-  let cookieHeader = null;
-  if (apiConfig.requiresCrumb) {
-    try {
-      const { cookie, crumb } = await getYahooCrumb();
-      cookieHeader = cookie;
-      params.set('crumb', crumb);
-      if (!params.has('modules')) params.set('modules', 'calendarEvents');
-    } catch (e) {
-      return new Response("Crumb fetch error: " + e.message, { status: 500, headers: corsHeaders });
-    }
+  if (apiConfig.requiresCrumb && !params.has('modules')) {
+    params.set('modules', 'calendarEvents');
   }
 
-  let targetUrlString = apiConfig.urlTemaplte;
-  for (const [key, value] of params.entries()) {
-    if (key === "apiId") continue;
-    targetUrlString = replacePlaceholder(targetUrlString, key, value);
-  }
-
-  if (targetUrlString.includes("{") && targetUrlString.includes("}")) {
-    return new Response("Missing required parameters for this API", { status: 400, headers: corsHeaders });
-  }
-
-  const targetUrl = new URL(targetUrlString);
-  if (method === "GET") {
+  const buildTargetUrl = (omitCrumb = false) => {
+    let urlStr = apiConfig.urlTemaplte;
     for (const [key, value] of params.entries()) {
-      if (key === 'apiId') continue;
-      if (!apiConfig.urlTemaplte.includes(`{${key}}`) && !apiConfig.urlTemaplte.includes(`{raw:${key}}`)) {
-        targetUrl.searchParams.append(key, value);
+      if (key === "apiId") continue;
+      if (omitCrumb && key === "crumb") continue;
+      urlStr = replacePlaceholder(urlStr, key, value);
+    }
+    if (omitCrumb && apiConfig.requiresCrumb) {
+      urlStr = replacePlaceholder(urlStr, 'crumb', '');
+    }
+    if (urlStr.includes("{") && urlStr.includes("}")) {
+      return null;
+    }
+    const built = new URL(urlStr);
+    if (method === "GET") {
+      for (const [key, value] of params.entries()) {
+        if (key === 'apiId') continue;
+        if (omitCrumb && key === 'crumb') continue;
+        if (!apiConfig.urlTemaplte.includes(`{${key}}`) && !apiConfig.urlTemaplte.includes(`{raw:${key}}`)) {
+          built.searchParams.append(key, value);
+        }
       }
     }
-  }
+    if (omitCrumb) {
+      built.searchParams.delete('crumb');
+    }
+    return built;
+  };
 
-  // Use a deterministic cache key
-  const cacheUrl = new URL(targetUrl.toString());
+  // Validate required params and check cache BEFORE fetching a Yahoo crumb
+  // so cache hits skip the 2-subrequest crumb exchange and survive isolate restarts.
+  const cacheUrl = buildTargetUrl(true);
+  if (!cacheUrl) {
+    return new Response("Missing required parameters for this API", { status: 400, headers: corsHeaders });
+  }
   if (method === "POST") {
     params.forEach((v, k) => {
       if (k !== 'apiId') cacheUrl.searchParams.append(`_p_${k}`, v);
@@ -97,15 +102,43 @@ export async function invokeApi(apiId, params, env, ctx, corsHeaders) {
   const cache = caches.default;
 
   if (shouldRefresh) {
-    await cache.delete(cacheKey);
+    try {
+      await cache.delete(cacheKey);
+    } catch (err) {
+      console.warn(`Cache delete failed for ${apiId}:`, err?.message || String(err));
+    }
   }
 
-  let response = await cache.match(cacheKey);
+  let response;
+  try {
+    response = await cache.match(cacheKey);
+  } catch (err) {
+    console.warn(`Cache match failed for ${apiId}:`, err?.message || String(err));
+    response = undefined;
+  }
   if (response) {
     const newResponse = new Response(response.body, response);
     newResponse.headers.set("X-Proxy-Cache", "HIT");
     Object.keys(corsHeaders).forEach(key => newResponse.headers.set(key, corsHeaders[key]));
     return newResponse;
+  }
+
+  let cookieHeader = null;
+  let usedCrumb = null;
+  if (apiConfig.requiresCrumb) {
+    try {
+      const { cookie, crumb } = await getYahooCrumb(ctx);
+      cookieHeader = cookie;
+      usedCrumb = crumb;
+      params.set('crumb', crumb);
+    } catch (e) {
+      return new Response("Crumb fetch error: " + e.message, { status: 500, headers: corsHeaders });
+    }
+  }
+
+  const targetUrl = buildTargetUrl(false);
+  if (!targetUrl) {
+    return new Response("Missing required parameters for this API", { status: 400, headers: corsHeaders });
   }
 
   try {
@@ -153,8 +186,9 @@ export async function invokeApi(apiId, params, env, ctx, corsHeaders) {
       }
 
       if (isUnauthorized) {
-        clearYahooCache();
-        const fresh = await getYahooCrumb();
+        clearYahooCache(usedCrumb, ctx);
+        const fresh = await getYahooCrumb(ctx);
+        usedCrumb = fresh.crumb;
         params.set('crumb', fresh.crumb);
         fetchOpts.headers['Cookie'] = fresh.cookie;
 
@@ -200,7 +234,11 @@ export async function invokeApi(apiId, params, env, ctx, corsHeaders) {
       Object.keys(corsHeaders).forEach(key => newResponse.headers.set(key, corsHeaders[key]));
 
       // Use waitUntil to avoid delaying the response while updating the cache
-      ctx.waitUntil(cache.put(cacheKey, newResponse.clone()));
+      ctx.waitUntil(
+        cache.put(cacheKey, newResponse.clone()).catch(err => {
+          console.warn(`Cache put failed for ${apiId}:`, err?.message || String(err));
+        })
+      );
     } else {
       // Prevent browser from caching error states like 429, 403, 500
       newResponse.headers.set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");

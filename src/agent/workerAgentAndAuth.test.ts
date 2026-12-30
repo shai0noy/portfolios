@@ -3,7 +3,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 // @ts-expect-error Plain ESM Worker module
 import workerEntry from '../../proxy/src/index.js';
 // @ts-expect-error Plain ESM Worker module
-import { decodeJsonBase64Url } from '../../proxy/src/crypto.js';
+import { decodeJsonBase64Url, sealJson } from '../../proxy/src/crypto.js';
+// @ts-expect-error Plain ESM Worker module
+import { getYahooCrumb, clearYahooCache } from '../../proxy/src/yahooCrumb.js';
+// @ts-expect-error Plain ESM Worker module
+import { invokeApi } from '../../proxy/src/proxy.js';
 import { getWorkerYahooCandidates, WorkerMarketService } from './workerRuntime';
 import { FinanceEngine } from '../lib/data/engine';
 import { Currency, Exchange } from '../lib/types';
@@ -78,11 +82,25 @@ function createMockGoogleAndSheetsFetch(sheetStore: Record<string, MockSheetStat
       // batchGet
       if (method === 'GET' && rest === '/values:batchGet') {
         const ranges = url.searchParams.getAll('ranges');
+        for (const r of ranges) {
+          const [sheetName] = r.split('!');
+          if (!(sheetName in store.sheets)) {
+            return new Response(
+              JSON.stringify({ error: { message: `Unable to parse range: ${r}` } }),
+              { status: 400, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+        }
         const valueRanges = ranges.map(r => {
-          const [sheetName, a1] = r.split('!');
+          const [sheetName, a1 = ''] = r.split('!');
           const allRows = store.sheets[sheetName] || [];
-          const startRow = a1?.startsWith('A2') ? 1 : 0;
-          return { range: r, values: allRows.slice(startRow) };
+          const rowMatch = a1.match(/^[A-Z]+(\d+)(?::[A-Z]+(\d+)?)?$/);
+          if (rowMatch) {
+            const startIdx = parseInt(rowMatch[1], 10) - 1;
+            const endIdx = rowMatch[2] ? parseInt(rowMatch[2], 10) : allRows.length;
+            return { range: r, values: allRows.slice(startIdx, endIdx) };
+          }
+          return { range: r, values: allRows };
         });
         return new Response(JSON.stringify({ valueRanges }), { status: 200 });
       }
@@ -107,8 +125,10 @@ function createMockGoogleAndSheetsFetch(sheetStore: Record<string, MockSheetStat
         }
 
         if (method === 'POST' && action === 'clear') {
-          if (a1.startsWith('A2')) {
-            store.sheets[sheetName] = rows.slice(0, 1);
+          const rowMatch = a1.match(/^[A-Z]+(\d+)/);
+          if (rowMatch) {
+            const keepCount = Math.max(0, parseInt(rowMatch[1], 10) - 1);
+            store.sheets[sheetName] = rows.slice(0, keepCount);
           } else {
             store.sheets[sheetName] = [];
           }
@@ -282,6 +302,7 @@ describe('Worker OAuth Redirect & Agent API', () => {
   });
 
   afterEach(() => {
+    clearYahooCache();
     vi.unstubAllGlobals();
   });
 
@@ -958,5 +979,361 @@ describe('Worker OAuth Redirect & Agent API', () => {
 
     const noHistHolding = engine.holdings.get('p_il_NOHIST')!;
     expect(noHistHolding.perf3m).toBeCloseTo(0.05, 4); // Clean fallback, not +2000%
+  });
+
+  it('keeps write-path subrequests bounded with zero-price holdings, deduplicates Yahoo crumb, and avoids 500/wipe on rebuild error', async () => {
+    // Seed 20 existing GEMEL/TASE holdings whose Live_Price is blank/0 (previously each triggered market fetches on every write)
+    for (let i = 1; i <= 20; i++) {
+      const id = String(10000 + i);
+      sheetStore.sheet_123.sheets.Transaction_Log.push([
+        '2025-02-01', 'p1', id, 'GEMEL', 'BUY', 5, 100, 'ILS',
+      ]);
+      sheetStore.sheet_123.sheets.Holdings.push([
+        id, 'GEMEL', 0, 'ILS', 0, `Fund ${i}`, `קרן ${i}`, 'Provident', 'SAVING_PROVIDENT', 0,
+      ]);
+    }
+
+    const baseFetch = createMockGoogleAndSheetsFetch(sheetStore);
+    let subrequestCount = 0;
+    let marketFetchCount = 0;
+    let failHoldingsWrite = false;
+    let crumbCookieCalls = 0;
+    let crumbTokenCalls = 0;
+
+    const trackedFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      subrequestCount++;
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr === 'https://fc.yahoo.com') {
+        crumbCookieCalls++;
+        return new Response('', { status: 200, headers: { 'set-cookie': 'A3=abc123; Path=/' } });
+      }
+      if (urlStr.startsWith('https://query1.finance.yahoo.com/v1/test/getcrumb')) {
+        crumbTokenCalls++;
+        return new Response('crumb-xyz', { status: 200 });
+      }
+      if (!urlStr.startsWith('https://oauth2.googleapis.com') && !urlStr.startsWith('https://sheets.googleapis.com')) {
+        marketFetchCount++;
+        return new Response('Not found', { status: 404 });
+      }
+      if (failHoldingsWrite && urlStr.includes('/values/Holdings')) {
+        throw new Error('Too many subrequests.');
+      }
+      return baseFetch(input, init);
+    });
+    vi.stubGlobal('fetch', trackedFetch);
+
+    (globalThis as any).caches = {
+      default: {
+        match: vi.fn(async () => {
+          subrequestCount++;
+          return undefined;
+        }),
+        put: vi.fn(async () => {
+          subrequestCount++;
+        }),
+        delete: vi.fn(async () => {
+          subrequestCount++;
+          return false;
+        }),
+      },
+    };
+
+    // 1. Concurrent getYahooCrumb calls within one request scope share a single crumb exchange,
+    // while separate request scopes do NOT share in-flight I/O promises (Cloudflare Workers isolation).
+    clearYahooCache();
+    const scopeA = { waitUntil: () => {} };
+    const scopeB = { waitUntil: () => {} };
+    const [crumbsA, crumbB] = await Promise.all([
+      Promise.all([getYahooCrumb(scopeA), getYahooCrumb(scopeA), getYahooCrumb(scopeA)]),
+      getYahooCrumb(scopeB),
+    ]);
+    expect(crumbCookieCalls).toBe(2); // 1 for scopeA, 1 for scopeB
+    expect(crumbTokenCalls).toBe(2);
+    expect(crumbsA.every((c: { crumb: string }) => c.crumb === 'crumb-xyz')).toBe(true);
+    expect(crumbB.crumb).toBe('crumb-xyz');
+
+    // 2. Mint an agent key
+    const loginRes = await workerEntry.fetch(
+      new Request('https://portfolios.noy-shai.workers.dev/auth/login?returnTo=https://shai0noy.github.io/portfolios/'),
+      env,
+      { waitUntil: () => {} }
+    );
+    const state = new URL(loginRes.headers.get('Location')!).searchParams.get('state')!;
+    const cbRes = await workerEntry.fetch(
+      new Request(`https://portfolios.noy-shai.workers.dev/auth/callback?code=valid_auth_code&state=${encodeURIComponent(state)}`),
+      env,
+      { waitUntil: () => {} }
+    );
+    const hashParams = new URLSearchParams(new URL(cbRes.headers.get('Location')!).hash.slice(1));
+    const cbPayload = decodeJsonBase64Url(hashParams.get('oauth_callback')!);
+
+    const mintRes = await workerEntry.fetch(
+      new Request('https://portfolios.noy-shai.workers.dev/agent/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cbPayload.session_token}` },
+        body: JSON.stringify({ spreadsheetId: 'sheet_123' }),
+      }),
+      env,
+      { waitUntil: () => {} }
+    );
+    const { token } = await mintRes.json();
+
+    // 3. Add a transaction for an existing holding: must NOT re-fetch the 20 zero-price holdings and must stay well under 50 subrequests
+    subrequestCount = 0;
+    marketFetchCount = 0;
+    const addRes = await workerEntry.fetch(
+      new Request('https://portfolios.noy-shai.workers.dev/agent/transactions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          date: '2025-03-01',
+          portfolioId: 'p1',
+          ticker: 'AAPL',
+          exchange: 'NASDAQ',
+          type: 'BUY',
+          originalQty: 2,
+          originalPrice: 200,
+          currency: 'USD',
+        }),
+      }),
+      env,
+      { waitUntil: () => {} }
+    );
+    expect(addRes.status).toBe(201);
+    expect(subrequestCount).toBeLessThan(25);
+    expect(marketFetchCount).toBeLessThanOrEqual(2);
+    // Existing zero-price GEMEL metadata preserved across all columns
+    const fundRow = sheetStore.sheet_123.sheets.Holdings.find(r => r[0] === '10001');
+    expect(fundRow?.[3]).toContain('"ILS"');
+    expect(fundRow?.[5]).toContain('Fund 1');
+    expect(fundRow?.[6]).toBe('קרן 1');
+    expect(fundRow?.[7]).toBe('Provident');
+    expect(fundRow?.[8]).toBe('SAVING_PROVIDENT');
+
+    // 4. If rebuilding Holdings throws after append, return 201 with warning instead of 500 and keep Holdings intact
+    const holdingsSnapshot = JSON.stringify(sheetStore.sheet_123.sheets.Holdings);
+    const txCountBeforeFail = sheetStore.sheet_123.sheets.Transaction_Log.length;
+    failHoldingsWrite = true;
+    const addWarnRes = await workerEntry.fetch(
+      new Request('https://portfolios.noy-shai.workers.dev/agent/transactions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          date: '2025-03-02',
+          portfolioId: 'p1',
+          ticker: 'AAPL',
+          exchange: 'NASDAQ',
+          type: 'BUY',
+          originalQty: 1,
+          originalPrice: 205,
+          currency: 'USD',
+          origOpenPriceAtCreationDate: 205,
+        }),
+      }),
+      env,
+      { waitUntil: () => {} }
+    );
+    expect(addWarnRes.status).toBe(201);
+    const addWarnJson = await addWarnRes.json();
+    expect(addWarnJson.success).toBe(true);
+    expect(addWarnJson.warnings?.[0]).toContain('Too many subrequests');
+    expect(sheetStore.sheet_123.sheets.Transaction_Log.length).toBe(txCountBeforeFail + 1);
+    expect(JSON.stringify(sheetStore.sheet_123.sheets.Holdings)).toBe(holdingsSnapshot);
+  });
+
+  it('returns a clear 401 message when the sealed Google OAuth refresh token returns invalid_grant', async () => {
+    const baseFetch = createMockGoogleAndSheetsFetch(sheetStore);
+    let expireRefresh = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (expireRefresh && urlStr === 'https://oauth2.googleapis.com/token') {
+        return new Response(
+          JSON.stringify({ error: 'invalid_grant', error_description: 'Token has been expired or revoked.' }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return baseFetch(input, init);
+    }));
+
+    const loginRes = await workerEntry.fetch(
+      new Request('https://portfolios.noy-shai.workers.dev/auth/login?returnTo=https://shai0noy.github.io/portfolios/'),
+      env,
+      { waitUntil: () => {} }
+    );
+    const state = new URL(loginRes.headers.get('Location')!).searchParams.get('state')!;
+    const cbRes = await workerEntry.fetch(
+      new Request(`https://portfolios.noy-shai.workers.dev/auth/callback?code=valid_auth_code&state=${encodeURIComponent(state)}`),
+      env,
+      { waitUntil: () => {} }
+    );
+    const hashParams = new URLSearchParams(new URL(cbRes.headers.get('Location')!).hash.slice(1));
+    const cbPayload = decodeJsonBase64Url(hashParams.get('oauth_callback')!);
+
+    // Minting fails with 401 (not 500) when session refresh token is expired
+    expireRefresh = true;
+    const mintFailRes = await workerEntry.fetch(
+      new Request('https://portfolios.noy-shai.workers.dev/agent/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cbPayload.session_token}` },
+        body: JSON.stringify({ spreadsheetId: 'sheet_123' }),
+      }),
+      env,
+      { waitUntil: () => {} }
+    );
+    expect(mintFailRes.status).toBe(401);
+    const mintFailJson = await mintFailRes.json();
+    expect(mintFailJson.error).toContain('refresh token');
+
+    // Also verify /agent/portfolios returns 401 with Testing-mode hint for an uncached expired refresh token
+    const expiredSealed = await sealJson(
+      { v: 1, sid: 'sheet_123', rt: 'expired_rt_unique_test', kid: 'k1', iat: Date.now() },
+      env.GOOGLE_CLIENT_SECRET
+    );
+    const portFailRes = await workerEntry.fetch(
+      new Request('https://portfolios.noy-shai.workers.dev/agent/portfolios', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ptf_${expiredSealed}` },
+      }),
+      env,
+      { waitUntil: () => {} }
+    );
+    expect(portFailRes.status).toBe(401);
+    const portFailJson = await portFailRes.json();
+    expect(portFailJson.error).toContain('Testing mode');
+  });
+
+  it('preserves existing TASE Holdings metadata when prefetched Globes+Yahoo omits fields, shares lookup cap, and skips crumb on cache hit', async () => {
+    sheetStore.sheet_123.sheets.Transaction_Log.push([
+      '2025-01-20', 'p1', 'TEVA', 'TASE', 'BUY', 10, 5000, 'ILA',
+    ]);
+    const taseHolding = new Array(20).fill('');
+    taseHolding[0] = 'TEVA';
+    taseHolding[1] = 'TASE';
+    taseHolding[2] = 5200;
+    taseHolding[3] = 'ILA';
+    taseHolding[4] = 52000;
+    taseHolding[5] = 'Teva Pharmaceutical';
+    taseHolding[6] = 'טבע תעשיות';
+    taseHolding[7] = 'Healthcare';
+    taseHolding[8] = 'STOCK';
+    taseHolding[18] = 629014;
+    sheetStore.sheet_123.sheets.Holdings.push(taseHolding);
+
+    const baseFetch = createMockGoogleAndSheetsFetch(sheetStore);
+    let crumbFetches = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr === 'https://fc.yahoo.com') {
+        crumbFetches++;
+        return new Response('', { status: 200, headers: { 'set-cookie': 'A3=c1; Path=/' } });
+      }
+      if (urlStr.startsWith('https://query1.finance.yahoo.com/v1/test/getcrumb')) {
+        return new Response('crumb-1', { status: 200 });
+      }
+      if (urlStr.includes('query1.finance.yahoo.com/v8/finance/chart/')) {
+        return new Response(JSON.stringify({
+          chart: { result: [{ meta: { currency: 'ILA', regularMarketPrice: 5300, regularMarketOpen: 5250, shortName: 'TEVA.TA' }, timestamp: [1737331200], indicators: { quote: [{ close: [5200], open: [5250] }] } }] },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (urlStr.includes('globes.co.il')) {
+        // Omit name_he and type so fetchGlobesData emits undefined / UNKNOWN
+        return new Response('<Instrument><last>5300</last><currency>ILS</currency><CurrencyRate>0.01</CurrencyRate><name_en>Teva</name_en><type></type></Instrument>', { status: 200 });
+      }
+      return baseFetch(input, init);
+    }));
+
+    // Crumb-free cache HIT must skip getYahooCrumb completely
+    const reqCtx = { waitUntil: () => {} };
+    (globalThis as any).caches = {
+      default: {
+        match: vi.fn(async (req: Request) => {
+          expect(req.url).not.toContain('crumb=');
+          return new Response('{"cached":true}', { status: 200 });
+        }),
+        put: vi.fn(async () => {}),
+        delete: vi.fn(async () => false),
+      },
+    };
+    const hitRes = await invokeApi('yahoo_hist', new URLSearchParams({ ticker: 'AAPL', range: '1d' }), env, reqCtx, {});
+    expect(hitRes.headers.get('X-Proxy-Cache')).toBe('HIT');
+    expect(crumbFetches).toBe(0);
+
+    // Switch back to empty cache for TASE write test
+    (globalThis as any).caches.default.match = vi.fn(async () => undefined);
+
+    const loginRes = await workerEntry.fetch(
+      new Request('https://portfolios.noy-shai.workers.dev/auth/login?returnTo=https://shai0noy.github.io/portfolios/'),
+      env,
+      reqCtx
+    );
+    const state = new URL(loginRes.headers.get('Location')!).searchParams.get('state')!;
+    const cbRes = await workerEntry.fetch(
+      new Request(`https://portfolios.noy-shai.workers.dev/auth/callback?code=valid_auth_code&state=${encodeURIComponent(state)}`),
+      env,
+      reqCtx
+    );
+    const cbPayload = decodeJsonBase64Url(new URLSearchParams(new URL(cbRes.headers.get('Location')!).hash.slice(1)).get('oauth_callback')!);
+    const mintRes = await workerEntry.fetch(
+      new Request('https://portfolios.noy-shai.workers.dev/agent/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cbPayload.session_token}` },
+        body: JSON.stringify({ spreadsheetId: 'sheet_123' }),
+      }),
+      env,
+      reqCtx
+    );
+    const { token } = await mintRes.json();
+
+    // Add to existing TASE holding without origOpenPriceAtCreationDate (triggers fetchTickerData Globes+Yahoo)
+    const addRes = await workerEntry.fetch(
+      new Request('https://portfolios.noy-shai.workers.dev/agent/transactions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          date: '2025-03-03',
+          portfolioId: 'p1',
+          ticker: 'TEVA',
+          exchange: 'TASE',
+          type: 'BUY',
+          originalQty: 5,
+          originalPrice: 5300,
+          currency: 'ILA',
+          numericId: 629014,
+        }),
+      }),
+      env,
+      reqCtx
+    );
+    expect(addRes.status).toBe(201);
+    const updatedTeva = sheetStore.sheet_123.sheets.Holdings.find(r => r[0] === 'TEVA');
+    expect(updatedTeva?.[5]).toContain('Teva Pharmaceutical');
+    expect(updatedTeva?.[6]).toBe('טבע תעשיות');
+    expect(updatedTeva?.[7]).toBe('Healthcare');
+    expect(updatedTeva?.[8]).toBe('STOCK');
+
+    // Stale-crumb clearYahooCache guard: concurrent 401 calls don't wipe a fresh in-flight refresh
+    clearYahooCache();
+    let resolveCookie!: (v: Response) => void;
+    let calls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr === 'https://fc.yahoo.com') {
+        calls++;
+        if (calls === 1) return new Response('', { status: 200, headers: { 'set-cookie': 'A3=old; Path=/' } });
+        return new Promise<Response>(r => { resolveCookie = r; });
+      }
+      return new Response(calls === 1 ? 'old-crumb' : 'new-crumb', { status: 200 });
+    }));
+    const s = {};
+    expect((await getYahooCrumb(s)).crumb).toBe('old-crumb');
+    clearYahooCache('old-crumb', s);
+    const p1 = getYahooCrumb(s);
+    clearYahooCache('old-crumb', s); // must NOT wipe p1
+    const p2 = getYahooCrumb(s);
+    resolveCookie(new Response('', { status: 200, headers: { 'set-cookie': 'A3=new; Path=/' } }));
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.crumb).toBe('new-crumb');
+    expect(r2.crumb).toBe('new-crumb');
+    expect(calls).toBe(2); // 1 initial + 1 shared refresh
   });
 });

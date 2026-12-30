@@ -3071,6 +3071,50 @@ var SheetsRestClient = class {
     }
   }
 };
+async function batchGetValuesWithFallback(sheets, ranges) {
+  try {
+    return await sheets.batchGetValues(ranges, "UNFORMATTED_VALUE");
+  } catch (e) {
+    if (e instanceof AgentApiError && e.status === 400 && e.message.includes("Unable to parse range")) {
+      const results = await Promise.all(ranges.map((r) => sheets.getValues(r, "UNFORMATTED_VALUE")));
+      const out = {};
+      ranges.forEach((r, idx) => {
+        out[r] = results[idx];
+      });
+      return out;
+    }
+    throw e;
+  }
+}
+function mergeHoldingMeta(existing, prefetched) {
+  if (!prefetched) return existing;
+  const existingType = existing.type?.type;
+  const prefetchedType = prefetched.type?.type;
+  return {
+    ...existing,
+    currency: existing.currency || prefetched.currency,
+    name: existing.name || prefetched.name,
+    nameHe: existing.nameHe || prefetched.nameHe,
+    sector: existing.sector || prefetched.sector,
+    type: existingType && existingType !== "UNKNOWN" ? existing.type : prefetchedType && prefetchedType !== "UNKNOWN" ? prefetched.type : existing.type || prefetched.type,
+    numericId: existing.numericId ?? prefetched.numericId ?? null
+  };
+}
+function verifySheetAgentKeyFromRows(metaRows, expectedKeyHash) {
+  const keyIdx = metadataHeaders.indexOf("Key");
+  const valIdx = metadataHeaders.indexOf("Value");
+  const meta = {};
+  for (const r of metaRows || []) {
+    if (r[keyIdx]) {
+      meta[String(r[keyIdx])] = r[valIdx] !== void 0 && r[valIdx] !== null ? String(r[valIdx]) : "";
+    }
+  }
+  const activeHash = (meta["agent_api_key_hash"] || "").trim();
+  if (!activeHash || activeHash !== expectedKeyHash) {
+    throw new AgentApiError(401, "Agent private key is invalid, revoked, or rotated for this spreadsheet.");
+  }
+  return meta;
+}
 async function verifySheetAgentKey(sheets, expectedKeyHash) {
   const meta = await sheets.getMetadataMap();
   const activeHash = (meta["agent_api_key_hash"] || "").trim();
@@ -3237,8 +3281,8 @@ function computePeriodChangesFromHistory(price, historical, prevClose) {
 }
 var WorkerMarketService = class {
   invokeProxy;
-  gemelMetaCache = null;
-  pensyaMetaCache = null;
+  gemelMetaPromise = null;
+  pensyaMetaPromise = null;
   constructor(invokeProxy) {
     this.invokeProxy = invokeProxy;
   }
@@ -3464,43 +3508,46 @@ var WorkerMarketService = class {
       return null;
     }
   }
-  async ensureGemelMeta() {
-    if (this.gemelMetaCache) return this.gemelMetaCache;
-    this.gemelMetaCache = /* @__PURE__ */ new Map();
-    try {
-      const endDate = /* @__PURE__ */ new Date();
-      const startDate = /* @__PURE__ */ new Date();
-      startDate.setFullYear(startDate.getFullYear() - 1);
-      const sParts = getDateParts(startDate);
-      const eParts = getDateParts(endDate);
-      const res = await this.invokeProxy("gemelnet_list", {
-        startYear: sParts.year,
-        startMonth: sParts.month,
-        endYear: eParts.year,
-        endMonth: eParts.month
-      });
-      if (res.ok) {
-        const xml = await res.text();
-        const rowRegex = /<Row\b[^>]*>([\s\S]*?)<\/Row>/gi;
-        let m;
-        while ((m = rowRegex.exec(xml)) !== null) {
-          const block = m[1];
-          const id = parseInt(extractXmlTag(block, "ID"), 10);
-          if (id && !this.gemelMetaCache.has(id)) {
-            this.gemelMetaCache.set(id, {
-              name: extractXmlTag(block, "SHM_KUPA"),
-              fundType: extractXmlTag(block, "SUG_KUPA") || void 0,
-              sector: extractXmlTag(block, "HITMAHUT_RASHIT") || void 0,
-              subSector: extractXmlTag(block, "HITMAHUT_MISHNIT") || void 0,
-              managementFee: extractXmlNumber(block, "SHIUR_DMEI_NIHUL_AHARON"),
-              depositFee: extractXmlNumber(block, "SHIUR_D_NIHUL_AHARON_HAFKADOT")
-            });
+  ensureGemelMeta() {
+    if (this.gemelMetaPromise) return this.gemelMetaPromise;
+    this.gemelMetaPromise = (async () => {
+      const map = /* @__PURE__ */ new Map();
+      try {
+        const endDate = /* @__PURE__ */ new Date();
+        const startDate = /* @__PURE__ */ new Date();
+        startDate.setFullYear(startDate.getFullYear() - 1);
+        const sParts = getDateParts(startDate);
+        const eParts = getDateParts(endDate);
+        const res = await this.invokeProxy("gemelnet_list", {
+          startYear: sParts.year,
+          startMonth: sParts.month,
+          endYear: eParts.year,
+          endMonth: eParts.month
+        });
+        if (res.ok) {
+          const xml = await res.text();
+          const rowRegex = /<Row\b[^>]*>([\s\S]*?)<\/Row>/gi;
+          let m;
+          while ((m = rowRegex.exec(xml)) !== null) {
+            const block = m[1];
+            const id = parseInt(extractXmlTag(block, "ID"), 10);
+            if (id && !map.has(id)) {
+              map.set(id, {
+                name: extractXmlTag(block, "SHM_KUPA"),
+                fundType: extractXmlTag(block, "SUG_KUPA") || void 0,
+                sector: extractXmlTag(block, "HITMAHUT_RASHIT") || void 0,
+                subSector: extractXmlTag(block, "HITMAHUT_MISHNIT") || void 0,
+                managementFee: extractXmlNumber(block, "SHIUR_DMEI_NIHUL_AHARON"),
+                depositFee: extractXmlNumber(block, "SHIUR_D_NIHUL_AHARON_HAFKADOT")
+              });
+            }
           }
         }
+      } catch {
       }
-    } catch {
-    }
-    return this.gemelMetaCache;
+      return map;
+    })();
+    return this.gemelMetaPromise;
   }
   async fetchGemelnetData(fundId) {
     if (!fundId || isNaN(fundId)) return null;
@@ -3564,41 +3611,44 @@ var WorkerMarketService = class {
       return null;
     }
   }
-  async ensurePensyaMeta() {
-    if (this.pensyaMetaCache) return this.pensyaMetaCache;
-    this.pensyaMetaCache = /* @__PURE__ */ new Map();
-    try {
-      const endDate = /* @__PURE__ */ new Date();
-      const startDate = /* @__PURE__ */ new Date();
-      startDate.setFullYear(startDate.getFullYear() - 1);
-      const sParts = getDateParts(startDate);
-      const eParts = getDateParts(endDate);
-      const res = await this.invokeProxy("pensyanet_list", {
-        startYear: sParts.year,
-        startMonth: sParts.month,
-        endYear: eParts.year,
-        endMonth: eParts.month
-      });
-      if (res.ok) {
-        const xml = await res.text();
-        const rowRegex = /<ROW\b[^>]*>([\s\S]*?)<\/ROW>/gi;
-        let m;
-        while ((m = rowRegex.exec(xml)) !== null) {
-          const block = m[1];
-          const id = parseInt(extractXmlTag(block, "ID"), 10);
-          if (id && !this.pensyaMetaCache.has(id)) {
-            this.pensyaMetaCache.set(id, {
-              name: extractXmlTag(block, "SHM_KRN"),
-              fundType: extractXmlTag(block, "SUG_KRN") || void 0,
-              managementFee: extractXmlNumber(block, "SHIUR_D_NIHUL_AHARON_NCHASIM"),
-              depositFee: extractXmlNumber(block, "SHIUR_D_NIHUL_AHARON_HAFKADOT")
-            });
+  ensurePensyaMeta() {
+    if (this.pensyaMetaPromise) return this.pensyaMetaPromise;
+    this.pensyaMetaPromise = (async () => {
+      const map = /* @__PURE__ */ new Map();
+      try {
+        const endDate = /* @__PURE__ */ new Date();
+        const startDate = /* @__PURE__ */ new Date();
+        startDate.setFullYear(startDate.getFullYear() - 1);
+        const sParts = getDateParts(startDate);
+        const eParts = getDateParts(endDate);
+        const res = await this.invokeProxy("pensyanet_list", {
+          startYear: sParts.year,
+          startMonth: sParts.month,
+          endYear: eParts.year,
+          endMonth: eParts.month
+        });
+        if (res.ok) {
+          const xml = await res.text();
+          const rowRegex = /<ROW\b[^>]*>([\s\S]*?)<\/ROW>/gi;
+          let m;
+          while ((m = rowRegex.exec(xml)) !== null) {
+            const block = m[1];
+            const id = parseInt(extractXmlTag(block, "ID"), 10);
+            if (id && !map.has(id)) {
+              map.set(id, {
+                name: extractXmlTag(block, "SHM_KRN"),
+                fundType: extractXmlTag(block, "SUG_KRN") || void 0,
+                managementFee: extractXmlNumber(block, "SHIUR_D_NIHUL_AHARON_NCHASIM"),
+                depositFee: extractXmlNumber(block, "SHIUR_D_NIHUL_AHARON_HAFKADOT")
+              });
+            }
           }
         }
+      } catch {
       }
-    } catch {
-    }
-    return this.pensyaMetaCache;
+      return map;
+    })();
+    return this.pensyaMetaPromise;
   }
   async fetchPensyanetData(fundId) {
     if (!fundId || isNaN(fundId)) return null;
@@ -3991,6 +4041,41 @@ function parseHoldingsSheetPriceMap(rows) {
   }
   return map;
 }
+function parseHoldingsSheetMetaMap(rows) {
+  const map = /* @__PURE__ */ new Map();
+  for (const row of rows) {
+    const item = mapRowToHolding(row, holdingMapping, holdingNumericKeys);
+    if (!item?.ticker) continue;
+    let ex;
+    try {
+      ex = item.exchange ? parseExchange(String(item.exchange)) : Exchange.NASDAQ;
+    } catch {
+      continue;
+    }
+    const cleanTicker = String(item.ticker).trim().toUpperCase();
+    if (!cleanTicker) continue;
+    let currency;
+    const rawCurr = item.currency ? String(item.currency).trim() : "";
+    if (rawCurr && !rawCurr.startsWith("=") && !rawCurr.startsWith("#") && rawCurr !== "Loading...") {
+      try {
+        currency = rawCurr === "ILA" ? Currency.ILA : normalizeCurrency(rawCurr);
+      } catch {
+        currency = void 0;
+      }
+    }
+    map.set(`${ex}:${cleanTicker}`, {
+      ticker: cleanTicker,
+      exchange: ex,
+      currency,
+      name: item.name && item.name !== "Loading..." ? String(item.name).trim() : void 0,
+      nameHe: item.nameHe ? String(item.nameHe) : void 0,
+      sector: item.sector ? String(item.sector) : void 0,
+      type: item.type ? new InstrumentClassification(String(item.type)) : void 0,
+      numericId: item.numericId ?? null
+    });
+  }
+  return map;
+}
 function enrichPortfoliosWithHoldings(portfolios, transactions, sheetPriceMap) {
   const holdingsByPortfolio = {};
   for (const txn of transactions) {
@@ -4252,13 +4337,28 @@ function createHoldingSheetRow(h, meta, rowNum) {
   row[19] = toGoogleFinanceExchangeCode(h.exchange);
   return row;
 }
-async function rebuildHoldingsSheetOnWorker(sheets, market) {
-  const [currentHoldingsRows, txRows] = await Promise.all([
-    sheets.getValues(HOLDINGS_RANGE, "UNFORMATTED_VALUE"),
-    sheets.getValues(TX_FETCH_RANGE, "UNFORMATTED_VALUE")
-  ]);
-  const existingPriceMap = parseHoldingsSheetPriceMap(currentHoldingsRows);
-  const transactions = parseTransactionsFromRows(txRows);
+var NON_SPLIT_EXCHANGES = /* @__PURE__ */ new Set([
+  Exchange.CASH,
+  Exchange.CBS,
+  Exchange.BOI,
+  Exchange.GEMEL,
+  Exchange.PENSION
+]);
+var MAX_WRITE_MARKET_LOOKUPS = 3;
+async function rebuildHoldingsSheetOnWorker(sheets, market, opts = {}) {
+  let currentHoldingsRows = opts.existingHoldingsRows;
+  let txRows = opts.txRows;
+  if (!currentHoldingsRows && !txRows) {
+    const batch = await batchGetValuesWithFallback(sheets, [HOLDINGS_RANGE, TX_FETCH_RANGE]);
+    currentHoldingsRows = batch[HOLDINGS_RANGE] || [];
+    txRows = batch[TX_FETCH_RANGE] || [];
+  } else if (!currentHoldingsRows) {
+    currentHoldingsRows = await sheets.getValues(HOLDINGS_RANGE, "UNFORMATTED_VALUE");
+  } else if (!txRows) {
+    txRows = await sheets.getValues(TX_FETCH_RANGE, "UNFORMATTED_VALUE");
+  }
+  const existingMetaMap = parseHoldingsSheetMetaMap(currentHoldingsRows || []);
+  const transactions = parseTransactionsFromRows(txRows || []);
   transactions.sort((a, b) => (coerceDate(a.date)?.getTime() || 0) - (coerceDate(b.date)?.getTime() || 0));
   const holdings = {};
   for (const txn of transactions) {
@@ -4277,23 +4377,39 @@ async function rebuildHoldingsSheetOnWorker(sheets, market) {
     }
   }
   const activeHoldings = Object.values(holdings).filter((h) => Math.abs(h.qty) > 1e-8);
-  const enriched = await Promise.all(
-    activeHoldings.map(async (h) => {
-      const key = `${h.exchange}:${h.ticker}`;
-      let meta = existingPriceMap.get(key);
-      if (!meta || !meta.name) {
+  const enriched = [];
+  const maxLookups = opts.maxMarketLookups ?? MAX_WRITE_MARKET_LOOKUPS;
+  let fetchedCount = 0;
+  const skippedTickers = [];
+  for (const h of activeHoldings) {
+    const key = `${h.exchange}:${h.ticker}`;
+    if (existingMetaMap.has(key)) {
+      const existing = existingMetaMap.get(key);
+      enriched.push({ h, meta: mergeHoldingMeta(existing, opts.prefetchedMetaMap?.get(key)) });
+      continue;
+    }
+    let meta = opts.prefetchedMetaMap?.get(key) ?? null;
+    const alreadyAttempted = opts.prefetchedMetaMap?.has(key) ?? false;
+    if (!alreadyAttempted) {
+      if (fetchedCount < maxLookups) {
+        fetchedCount++;
         const fresh = await market.fetchTickerData(h.ticker, h.exchange, h.numericId, false);
-        if (fresh) meta = { ...meta || {}, ...fresh };
+        if (fresh) meta = fresh;
+      } else {
+        skippedTickers.push(key);
       }
-      return { h, meta: meta || null };
-    })
-  );
+    }
+    enriched.push({ h, meta });
+  }
   const rowsToWrite = enriched.map(({ h, meta }, idx) => createHoldingSheetRow(h, meta, idx + 2));
-  await sheets.clearValues(HOLDINGS_RANGE);
+  const lastCol = String.fromCharCode(65 + holdingsHeaders.length - 1);
   if (rowsToWrite.length > 0) {
     await sheets.updateValues(`${HOLDINGS_SHEET}!A2`, rowsToWrite, "USER_ENTERED");
   }
+  const clearStartRow = rowsToWrite.length + 2;
+  await sheets.clearValues(`${HOLDINGS_SHEET}!A${clearStartRow}:${lastCol}`);
   await sheets.setMetadataValue("holdings_rebuild", toGoogleSheetDateFormat(/* @__PURE__ */ new Date()));
+  return skippedTickers.length > 0 ? [`Skipped metadata lookup for ${skippedTickers.join(", ")} due to Worker subrequest cap; rebuild Holdings in the app to populate names.`] : [];
 }
 function buildTransactionSheetRow(t, sheetCommissionOverride) {
   const rowData = { ...t };
@@ -5008,16 +5124,20 @@ var VALID_TXN_TYPES = /* @__PURE__ */ new Set([
   "FEE"
 ]);
 async function addAgentTransactions(sheets, market, expectedKeyHash, body) {
-  await verifySheetAgentKey(sheets, expectedKeyHash);
   const rawItems = Array.isArray(body?.transactions) ? body.transactions : body?.transaction ? [body.transaction] : [body];
+  const initialBatch = await batchGetValuesWithFallback(sheets, [
+    METADATA_RANGE,
+    PORT_OPT_RANGE,
+    TX_FETCH_RANGE,
+    HOLDINGS_RANGE
+  ]);
+  verifySheetAgentKeyFromRows(initialBatch[METADATA_RANGE] || [], expectedKeyHash);
   if (!rawItems.length) {
     throw new AgentApiError(400, "At least one transaction object is required.");
   }
-  const [portRows, existingTxRows, holdingsRows] = await Promise.all([
-    sheets.getValues(PORT_OPT_RANGE, "UNFORMATTED_VALUE"),
-    sheets.getValues(TX_FETCH_RANGE, "UNFORMATTED_VALUE"),
-    sheets.getValues(HOLDINGS_RANGE, "UNFORMATTED_VALUE")
-  ]);
+  const portRows = initialBatch[PORT_OPT_RANGE] || [];
+  const existingTxRows = initialBatch[TX_FETCH_RANGE] || [];
+  const holdingsRows = initialBatch[HOLDINGS_RANGE] || [];
   const portfolios = parsePortfoliosFromRows(portRows);
   const portMap = new Map(portfolios.map((p) => [p.id, p]));
   const existingTxns = parseTransactionsFromRows(existingTxRows);
@@ -5032,6 +5152,8 @@ async function addAgentTransactions(sheets, market, expectedKeyHash, body) {
   }
   const normalizedTxns = [];
   const needsOrigOpenFromSheet = [];
+  const prefetchedMetaMap = /* @__PURE__ */ new Map();
+  let marketLookupCount = 0;
   for (const item of rawItems) {
     const type = String(item.type || "").trim().toUpperCase();
     if (type === "DIVIDEND") {
@@ -5126,8 +5248,14 @@ async function addAgentTransactions(sheets, market, expectedKeyHash, body) {
     }
     const hasExplicitOrigOpen = item.origOpenPriceAtCreationDate !== void 0 && item.origOpenPriceAtCreationDate !== null;
     let origOpenPrice = hasExplicitOrigOpen ? Number(item.origOpenPriceAtCreationDate) : void 0;
-    if (origOpenPrice === void 0) {
-      const live = await market.fetchTickerData(ticker, exchange, numericId, false);
+    if (origOpenPrice === void 0 && !NON_SPLIT_EXCHANGES.has(exchange)) {
+      const marketKey = `${exchange}:${ticker}`;
+      let live = prefetchedMetaMap.get(marketKey);
+      if (!prefetchedMetaMap.has(marketKey) && marketLookupCount < MAX_WRITE_MARKET_LOOKUPS) {
+        marketLookupCount++;
+        live = await market.fetchTickerData(ticker, exchange, numericId, false);
+        prefetchedMetaMap.set(marketKey, live ?? null);
+      }
       if (live?.openPrice && live.openPrice > 0) {
         origOpenPrice = live.openPrice;
       } else if (live?.price && live.price > 0) {
@@ -5137,7 +5265,7 @@ async function addAgentTransactions(sheets, market, expectedKeyHash, body) {
         numericId = live.numericId;
       }
     }
-    needsOrigOpenFromSheet.push(!hasExplicitOrigOpen);
+    needsOrigOpenFromSheet.push(!hasExplicitOrigOpen && !NON_SPLIT_EXCHANGES.has(exchange));
     normalizedTxns.push({
       date: formatYYYYMMDD(parsedDate),
       portfolioId,
@@ -5211,7 +5339,18 @@ async function addAgentTransactions(sheets, market, expectedKeyHash, body) {
       }
     }
   }
-  await rebuildHoldingsSheetOnWorker(sheets, market);
+  const warnings = [];
+  try {
+    const rebuildWarnings = await rebuildHoldingsSheetOnWorker(sheets, market, {
+      existingHoldingsRows: holdingsRows,
+      prefetchedMetaMap,
+      maxMarketLookups: Math.max(0, MAX_WRITE_MARKET_LOOKUPS - marketLookupCount)
+    });
+    warnings.push(...rebuildWarnings);
+  } catch (e) {
+    console.warn("Holdings rebuild failed after adding transaction(s):", e);
+    warnings.push(`Transaction(s) saved, but refreshing the Holdings tab failed: ${e?.message || String(e)}`);
+  }
   return {
     success: true,
     addedCount: normalizedTxns.length,
@@ -5219,18 +5358,24 @@ async function addAgentTransactions(sheets, market, expectedKeyHash, body) {
       ...t,
       ...t.currency === Currency.ILA || t.currency === Currency.ILS ? { commissionILS: t.commission || 0 } : {},
       rowIndex: startRow + idx
-    }))
+    })),
+    ...warnings.length > 0 ? { warnings } : {}
   };
 }
 async function updateAgentTransaction(sheets, market, expectedKeyHash, rowIndex, body, isPartial) {
   if (!Number.isInteger(rowIndex) || rowIndex < 2) {
     throw new AgentApiError(400, "rowIndex must be an integer >= 2.");
   }
-  await verifySheetAgentKey(sheets, expectedKeyHash);
-  const [portRows, allTxRows] = await Promise.all([
-    sheets.getValues(PORT_OPT_RANGE, "UNFORMATTED_VALUE"),
-    sheets.getValues(TX_FETCH_RANGE, "UNFORMATTED_VALUE")
+  const initialBatch = await batchGetValuesWithFallback(sheets, [
+    METADATA_RANGE,
+    PORT_OPT_RANGE,
+    TX_FETCH_RANGE,
+    HOLDINGS_RANGE
   ]);
+  verifySheetAgentKeyFromRows(initialBatch[METADATA_RANGE] || [], expectedKeyHash);
+  const portRows = initialBatch[PORT_OPT_RANGE] || [];
+  const allTxRows = initialBatch[TX_FETCH_RANGE] || [];
+  const holdingsRows = initialBatch[HOLDINGS_RANGE] || [];
   const portfolios = parsePortfoliosFromRows(portRows);
   const portMap = new Map(portfolios.map((p) => [p.id, p]));
   const rawExistingRow = allTxRows[rowIndex - 2];
@@ -5323,21 +5468,36 @@ async function updateAgentTransaction(sheets, market, expectedKeyHash, rowIndex,
   if (formulaRequests.length > 0) {
     await sheets.batchUpdate(formulaRequests);
   }
-  await rebuildHoldingsSheetOnWorker(sheets, market);
+  const warnings = [];
+  try {
+    const rebuildWarnings = await rebuildHoldingsSheetOnWorker(sheets, market, { existingHoldingsRows: holdingsRows });
+    warnings.push(...rebuildWarnings);
+  } catch (e) {
+    console.warn("Holdings rebuild failed after updating transaction:", e);
+    warnings.push(`Transaction updated, but refreshing the Holdings tab failed: ${e?.message || String(e)}`);
+  }
   return {
     success: true,
     transaction: {
       ...updatedTxn,
       ...currency === Currency.ILA || currency === Currency.ILS ? { commissionILS: majorCommission } : {}
-    }
+    },
+    ...warnings.length > 0 ? { warnings } : {}
   };
 }
 async function deleteAgentTransaction(sheets, market, expectedKeyHash, rowIndex, opts = {}) {
   if (!Number.isInteger(rowIndex) || rowIndex < 2) {
     throw new AgentApiError(400, "rowIndex must be an integer >= 2.");
   }
-  await verifySheetAgentKey(sheets, expectedKeyHash);
-  const rowRes = await sheets.getValues(`${TX_SHEET_NAME}!A${rowIndex}:V${rowIndex}`, "UNFORMATTED_VALUE");
+  const targetRowRange = `${TX_SHEET_NAME}!A${rowIndex}:V${rowIndex}`;
+  const initialBatch = await batchGetValuesWithFallback(sheets, [
+    METADATA_RANGE,
+    targetRowRange,
+    HOLDINGS_RANGE
+  ]);
+  verifySheetAgentKeyFromRows(initialBatch[METADATA_RANGE] || [], expectedKeyHash);
+  const rowRes = initialBatch[targetRowRange] || [];
+  const holdingsRows = initialBatch[HOLDINGS_RANGE] || [];
   const rawRow = rowRes[0];
   if (!rawRow || rawRow.every((c) => c === "" || c === null || c === void 0)) {
     throw new AgentApiError(404, `Transaction at rowIndex ${rowIndex} not found.`);
@@ -5372,10 +5532,18 @@ async function deleteAgentTransaction(sheets, market, expectedKeyHash, rowIndex,
       }
     }
   ]);
-  await rebuildHoldingsSheetOnWorker(sheets, market);
+  const warnings = [];
+  try {
+    const rebuildWarnings = await rebuildHoldingsSheetOnWorker(sheets, market, { existingHoldingsRows: holdingsRows });
+    warnings.push(...rebuildWarnings);
+  } catch (e) {
+    console.warn("Holdings rebuild failed after deleting transaction:", e);
+    warnings.push(`Transaction deleted, but refreshing the Holdings tab failed: ${e?.message || String(e)}`);
+  }
   return {
     success: true,
-    deletedTransaction: formatTransactionForApi(parsed)
+    deletedTransaction: formatTransactionForApi(parsed),
+    ...warnings.length > 0 ? { warnings } : {}
   };
 }
 function buildDividendSheetRow(exchange, ticker, date, amount, source, currency) {
